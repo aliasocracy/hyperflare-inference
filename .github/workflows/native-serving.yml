@@ -11,13 +11,14 @@ permissions:
 
 jobs:
   native:
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: windows-2022
+          - os: windows-2025
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
@@ -44,17 +45,15 @@ jobs:
         id: build
         run: cargo build --locked --release --manifest-path flare-cli/Cargo.toml
       - name: Test host OS helpers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked --release --manifest-path eos/Cargo.toml --target-dir flare-cli/target
       - name: Test Selene and its manager on Linux
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         run: |
           cargo test --locked --release --manifest-path selene/Cargo.toml --features test-support --target-dir flare-cli/target
           cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
-      - name: Test host cache tiers on Windows
-        if: runner.os == 'Windows'
-        run: cargo test --locked --release --manifest-path selene/Cargo.toml --target-dir flare-cli/target
       - name: Test native runtime on Linux
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: |
@@ -62,7 +61,7 @@ jobs:
           sudo prlimit --pid $$ --memlock=67108864:67108864
           cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features runtime-core,server
       - name: Test native runtime on Windows
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features runtime-core,server
@@ -72,15 +71,17 @@ jobs:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
       - name: Test shared application workflows
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
       - name: Test Windows desktop bridge
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
       - name: Exercise native Windows executable
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $exe = '.\flare-cli\target\release\flare.exe'

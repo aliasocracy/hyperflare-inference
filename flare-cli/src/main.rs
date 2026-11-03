@@ -442,7 +442,6 @@ fn resolve_core_path(
 > {
     let core = args.core.as_ref().ok_or("rank zero requires a core")?;
     let mut origin = None;
-    let mut lease = None;
     let local =
         if crate::cache_support::explicit_core_path(core).map_err(|error| error.to_string())? {
             None
@@ -455,11 +454,11 @@ fn resolve_core_path(
                 .map(|(entry, pinned)| hub::refresh_model(&store, entry, pinned, args))
                 .transpose()?
         };
-    let path = if let Some((entry, repository)) = local {
+    // A leased cache entry is loaded from the directory its lease pins. Canonicalizing
+    // it would only name an alias, such as a Windows verbatim path with long names.
+    let (root, lease) = if let Some((entry, repository)) = local {
         origin = repository;
-        let directory = entry.directory().to_owned();
-        lease = Some(entry);
-        directory
+        (entry.directory().to_owned(), Some(entry))
     } else if hub::is_repository(core) {
         let text = core.to_str().ok_or("repository must be UTF-8")?;
         origin = Some(hub::repository(text)?.0.to_owned());
@@ -477,9 +476,7 @@ fn resolve_core_path(
             &[],
             progress,
         )?;
-        let directory = entry.directory().to_path_buf();
-        lease = Some(entry);
-        directory
+        (entry.directory().to_owned(), Some(entry))
     } else {
         if args.hub.revision.is_some()
             || args.hub.filename.is_some()
@@ -489,15 +486,13 @@ fn resolve_core_path(
                 "download options apply to Hugging Face origins, not local core paths".into(),
             );
         }
-        core.clone()
-    };
-    let root = path
-        .canonicalize()
-        .map_err(|e| format!("cannot access core {}: {e}", path.display()))?;
-    if lease.is_none() {
-        lease = local_core_lease(&root, args.hub.core_cache.as_deref())
+        let root = core
+            .canonicalize()
+            .map_err(|e| format!("cannot access core {}: {e}", core.display()))?;
+        let lease = local_core_lease(&root, args.hub.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
-    }
+        (root, lease)
+    };
     Ok((root, origin, lease))
 }
 
@@ -960,13 +955,31 @@ mod tests {
             let mut progress = flare_helios::startup::StartupProgress::silent();
             let (path, _, _, lease) = super::load_core(&args, &mut progress).unwrap();
             assert_eq!(lease.as_ref().unwrap().id(), expected);
-            assert_eq!(
-                path,
-                lease.as_ref().unwrap().directory().canonicalize().unwrap()
-            );
+            assert_eq!(path, lease.as_ref().unwrap().directory());
             assert!(store.evict(&model, &expected).is_err());
             assert_eq!(store.resolve(&model).unwrap().unwrap().id(), second);
         }
+        #[cfg(unix)]
+        let aliased_root = {
+            let link = temp.path().join("models-link");
+            std::os::unix::fs::symlink(&model_root, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let aliased_root = model_root.clone();
+        let aliased_args = run_args(
+            Path::new("owner/offline"),
+            &profile,
+            &aliased_root,
+            &temp.path().join("trust.toml"),
+            Some(&publisher),
+        );
+        let mut progress = flare_helios::startup::StartupProgress::silent();
+        let (path, _, _, lease) = super::load_core(&aliased_args, &mut progress).unwrap();
+        assert_eq!(path, lease.as_ref().unwrap().directory());
+        assert!(path.starts_with(&aliased_root));
+        assert_ne!(path, path.canonicalize().unwrap());
+        drop(lease);
         let args = run_args(
             Path::new("owner/offline@absent"),
             &profile,
