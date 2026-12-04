@@ -1621,6 +1621,12 @@ byte progress. Executable resources are verified as part of kernel and graph
 preparation.
 Memory loading advances by bytes; kernel and execution preparation
 advance by resource counts. Stages with no known total show a cycling bar.
+When mapped-host VMA setup overlaps with device weight uploads, `Allocate model
+memory` appends `(overlapping)` to its host-size summary. When kernel, graph,
+embedding, cache, or prefix-cache stages run in the background alongside
+mapped-host weight loading, they are replayed in canonical stage order after
+`Load weights` completes with a ` · overlapped` detail suffix and their
+original measured elapsed times.
 Completed stages show `[    OK    ]`; a failed stage shows `[  FAILED  ]`.
 A narrow terminal truncates the description while preserving status and timing.
 Redirected output contains plain start and completion lines without animation.

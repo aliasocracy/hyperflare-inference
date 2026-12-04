@@ -829,9 +829,13 @@ persistent model store.
 ## Loading and compatibility
 
 The loader resolves the selected signed rank metadata, validates allocations and
-initializers, pins all required files, and schedules contiguous payload slices
-through bounded pinned staging and asynchronous upload. The staging bound is
-process-wide; adding ranks must not multiply it.
+initializers, pins all required files, and streams `Device` payload slices
+through runtime-sized bounded pinned staging and asynchronous upload while
+reading 4 KiB-aligned `MappedHost` spans directly into mapped host allocations
+(with per-worker aligned bounce buffers for unaligned edges and strided
+initializers). The pinned staging bound (at most `128 MiB`, scaled down under
+low available host memory to `16 MiB`) is process-wide; adding ranks must not
+multiply it.
 Preflight the open-file limit against the selected closure. Coalescing adjacent
 reads may improve throughput without changing initializer semantics or handle
 lifetimes. GPU storage and resource owners outlive all queued work.

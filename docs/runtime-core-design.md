@@ -1100,15 +1100,42 @@ The loader releases clean core file pages before CUDA context creation and
 after payload loading. On integrated GPUs, distribution and verification can fill
 shared DRAM with file cache that the CUDA driver does not count as free memory.
 Payload loading opens the core with `O_DIRECT`, bypassing the page cache.
-Each rank uses four file-reader threads and four pinned staging buffers of
-`4 MiB / rank_count`. Total staging is 16 MiB plus at most one 4 KiB alignment
-block per buffer. Reads cover complete 4 KiB blocks; only declared payload
-bytes are copied to their destinations. A partial final file block is accepted
-when it contains the entire requested payload; missing payload bytes fail loading.
+For each memory tier (`Device` and `MappedHost`), the loader selects a runtime
+`IoPlan` from CPU count, rank count, Linux block-device `optimal_io_size` when
+available, and available host memory: each rank runs between four and eight
+file-reader threads (`clamp(cpus / ranks, 4, 8)`), and device-tier pinned
+staging double-buffers up to `2 * readers` slots per rank within a process-wide
+staging cap of `min(128 MiB, max(16 MiB, MemAvailable / 200))` across all ranks
+(defaulting to `128 MiB` when available memory is unreadable). Chunk size starts
+at up to `8 MiB` divided by rank count (aligned to 4 KiB and, where within the
+per-rank staging budget, to `optimal_io_size`), and shrinks when needed so
+`ranks * slots * (chunk_bytes + 8 KiB)` never exceeds the process-wide staging
+cap. Reads cover complete 4 KiB blocks; only declared payload bytes are written
+to their destinations. A partial final file block is accepted when it contains
+the entire requested payload; missing payload bytes fail loading.
+
 Each rank uploads device chunks asynchronously on its own CUDA stream, with
-completion events guarding buffer reuse. Host-resident payloads are copied
-from staging into their final mapped allocations. Readers join and uploads
-drain before relocations, module loading, or graph execution.
+completion events guarding staging buffer reuse. Host-resident `MappedHost`
+spans whose file and destination offsets share 4 KiB alignment read directly
+into mapped host memory via `O_DIRECT` without CUDA staging; unaligned span
+edges, alignment-mismatched spans, and strided initializers read through
+per-worker 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` +
+`cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
+mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
+device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
+pre-faulting run only when the host Linux transparent huge page policy is
+non-blocking (matching `eos::map_host`), avoiding synchronous direct compaction
+stalls under `defrag=madvise` or `always`. Host memory registration then runs in
+`512 MiB`-aligned chunks coordinated through `RegistrationGate` so `MappedHost`
+`O_DIRECT` readers stream into each chunk as soon as it is registered. Once
+registration finishes, kernel loading, graph preparation, embedding-table
+setup, cache allocation, and host prefix-cache setup overlap with remaining
+`MappedHost` reads (except when `Memory::Peer` allocations require host-payload
+peer-table scanning before graph preparation). Readers join and uploads drain
+before relocations, async-transfer setup, or graph execution. On single-process
+non-clustered loads, frontend tokenizer and chat-template loading also runs on a
+background CPU thread during model startup and is reused when the server session
+starts.
 
 The serving process contains no Python interpreter. Loader tests inspect
 `/proc/self/maps` after reconstruction. Startup measurements separate context
