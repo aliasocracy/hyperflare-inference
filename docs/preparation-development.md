@@ -144,7 +144,12 @@ b12x's offline compiler initializer, Inductor's subprocess sidecar and job worke
 and direct spawned Inductor workers, and place `sys.path` ahead of
 `torch_package_root` in Inductor subprocess `PYTHONPATH` so workspace and
 virtual-environment packages are not shadowed. The lightweight Triton bootstrap
-does not import Torch or initialize CUDA.
+does not import Torch or initialize CUDA. Importing `ignition.preparation.tuning`
+also invokes `ignition.runtime_patches.apply()` and binds `TRITON_LIBDEVICE_PATH`
+from the active `CUDA_HOME` so Triton kernels compiled before session creation
+share the CUDA toolkit's libdevice identity; callers configuring `[paths] cuda`
+must invoke `ignition.cli.environment.apply()` before importing
+`ignition.preparation.tuning`.
 
 The runtime patches defer mutation-region recomputation during single-node
 auto-functionalization decomposition, directly construct eligible no-clone
