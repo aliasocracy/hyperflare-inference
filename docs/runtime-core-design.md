@@ -1211,8 +1211,13 @@ CUDA free bytes do not describe every driver resource limit.
 
 Address reservations are established before allocation. Allocation, payload
 loading, kernel loading, and execution preparation each run concurrently across
-ranks, joining all rank threads between stages. Loading retains a process-wide
-16 MiB pinned staging bound and displays aggregate progress for each stage.
+ranks, overlapping mapped-host VMA setup with device weight uploads and
+overlapping chunked host registration and runtime setup with mapped-host reads
+when permitted by the core's memory layout (joining rank threads at each barrier
+and before relocations, async-transfer setup, or graph execution). Device
+payload loading retains the process-wide `16–128 MiB` pinned staging cap
+(`min(128 MiB, max(16 MiB, MemAvailable / 200))` divided across ranks) and
+displays aggregate progress for each stage.
 Serving uses ordinary shared pointers; no IPC import,
 Python process, or socket protocol is involved. Each model and TP size requires
 independent numerical and serving validation. The
