@@ -8278,8 +8278,10 @@ mod tests {
                                 u64::from(mode == 0 || same_row)
                             );
                             promoted.close().unwrap();
+                            drop(promoted);
                         } else {
                             recovered.close().unwrap();
+                            drop(recovered);
                         }
                         fs::remove_dir_all(directory).unwrap();
                     }

@@ -1753,7 +1753,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     let req3_started = Instant::now();
     let key3 = submit_branch(&mut store, 2, 3);
     assert!(store.inbound[&JobId(3)].rode_preexisting);
-    store.inbound_rate.age(Duration::from_secs(100));
+    store.inbound_rate.age(Duration::from_secs(300));
     assert_eq!(store.stats().inbound_rate, INITIAL_STAGED_DISK_RATE);
 
     wait_until(req2_started, slow_hold);
@@ -1840,6 +1840,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1975,6 +1976,7 @@ fn leader_private_failure_with_slow_follower_updates_inbound_rate_and_rejects() 
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
