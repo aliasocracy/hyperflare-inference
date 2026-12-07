@@ -429,6 +429,28 @@ fn local_core_lease(
         .map_err(|error| error.to_string())
 }
 
+fn leased_core_path(
+    entry: &flare_helios::core::cache::Entry,
+) -> Result<std::path::PathBuf, String> {
+    #[cfg(unix)]
+    {
+        // Resolve symlinks while the entry lease is held so later Unix consumers
+        // (`launch::Peers::start` and `distribution::root`) keep reaching the
+        // leased directory even if an alias in `--core-cache` moves.
+        entry
+            .directory()
+            .canonicalize()
+            .map_err(|e| format!("cannot access core {}: {e}", entry.directory().display()))
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, keep the leased directory spelling without converting it
+        // into a verbatim `\\?\` alias; the lease already pins this directory
+        // and Windows `flare run` does not start remote peers.
+        Ok(entry.directory().to_owned())
+    }
+}
+
 fn resolve_core_path(
     args: &cli::Run,
     progress: &mut StartupProgress,
@@ -454,11 +476,10 @@ fn resolve_core_path(
                 .map(|(entry, pinned)| hub::refresh_model(&store, entry, pinned, args))
                 .transpose()?
         };
-    // A leased cache entry is loaded from the directory its lease pins. Canonicalizing
-    // it would only name an alias, such as a Windows verbatim path with long names.
     let (root, lease) = if let Some((entry, repository)) = local {
         origin = repository;
-        (entry.directory().to_owned(), Some(entry))
+        let root = leased_core_path(&entry)?;
+        (root, Some(entry))
     } else if hub::is_repository(core) {
         let text = core.to_str().ok_or("repository must be UTF-8")?;
         origin = Some(hub::repository(text)?.0.to_owned());
@@ -476,7 +497,8 @@ fn resolve_core_path(
             &[],
             progress,
         )?;
-        (entry.directory().to_owned(), Some(entry))
+        let root = leased_core_path(&entry)?;
+        (root, Some(entry))
     } else {
         if args.hub.revision.is_some()
             || args.hub.filename.is_some()
@@ -955,31 +977,46 @@ mod tests {
             let mut progress = flare_helios::startup::StartupProgress::silent();
             let (path, _, _, lease) = super::load_core(&args, &mut progress).unwrap();
             assert_eq!(lease.as_ref().unwrap().id(), expected);
+            #[cfg(unix)]
+            assert_eq!(
+                path,
+                lease.as_ref().unwrap().directory().canonicalize().unwrap()
+            );
+            #[cfg(not(unix))]
             assert_eq!(path, lease.as_ref().unwrap().directory());
             assert!(store.evict(&model, &expected).is_err());
             assert_eq!(store.resolve(&model).unwrap().unwrap().id(), second);
         }
         #[cfg(unix)]
-        let aliased_root = {
-            let link = temp.path().join("models-link");
-            std::os::unix::fs::symlink(&model_root, &link).unwrap();
-            link
-        };
-        #[cfg(not(unix))]
-        let aliased_root = model_root.clone();
-        let aliased_args = run_args(
-            Path::new("owner/offline"),
-            &profile,
-            &aliased_root,
-            &temp.path().join("trust.toml"),
-            Some(&publisher),
-        );
-        let mut progress = flare_helios::startup::StartupProgress::silent();
-        let (path, _, _, lease) = super::load_core(&aliased_args, &mut progress).unwrap();
-        assert_eq!(path, lease.as_ref().unwrap().directory());
-        assert!(path.starts_with(&aliased_root));
-        assert_ne!(path, path.canonicalize().unwrap());
-        drop(lease);
+        {
+            let aliased_root = temp.path().join("models-link");
+            std::os::unix::fs::symlink(&model_root, &aliased_root).unwrap();
+            let aliased_args = run_args(
+                Path::new("owner/offline"),
+                &profile,
+                &aliased_root,
+                &temp.path().join("trust.toml"),
+                Some(&publisher),
+            );
+            let mut progress = flare_helios::startup::StartupProgress::silent();
+            let (path, _, _, lease) = super::load_core(&aliased_args, &mut progress).unwrap();
+            let canonical_model_root = model_root.canonicalize().unwrap();
+            assert_eq!(
+                path,
+                lease.as_ref().unwrap().directory().canonicalize().unwrap()
+            );
+            assert!(path.starts_with(&canonical_model_root));
+            // Repoint the cache-root symlink to an empty directory after model
+            // selection; the resolved load path must keep reaching the leased core.
+            let moved_root = temp.path().join("other-models");
+            std::fs::create_dir_all(&moved_root).unwrap();
+            std::fs::remove_file(&aliased_root).unwrap();
+            std::os::unix::fs::symlink(&moved_root, &aliased_root).unwrap();
+            assert!(!lease.as_ref().unwrap().directory().exists());
+            assert!(std::fs::File::open(crate::launch::primary_path(&path)).is_ok());
+            assert!(store.evict(&model, &second).is_err());
+            drop(lease);
+        }
         let args = run_args(
             Path::new("owner/offline@absent"),
             &profile,

@@ -47,11 +47,12 @@ jobs:
       - name: Test host OS helpers
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked --release --manifest-path eos/Cargo.toml --target-dir flare-cli/target
-      - name: Test Selene and its manager on Linux
+      - name: Test Selene on Linux
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
-        run: |
-          cargo test --locked --release --manifest-path selene/Cargo.toml --features test-support --target-dir flare-cli/target
-          cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
+        run: cargo test --locked --release --manifest-path selene/Cargo.toml --features test-support --target-dir flare-cli/target
+      - name: Test Selene manager on Linux
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
+        run: cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
       - name: Test native runtime on Linux
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         env:
