@@ -230,6 +230,7 @@ def test_cluster_export_combines_received_sources_into_payload_core(tmp_path):
         combine(output, [local, received], [], publisher=publisher(), cluster=(2, 'fixture-cluster'))
     envelope = manifest(output)
     deployment = schema()('DeploymentBody').FromString(envelope.deployments[0].body)
+    assert deployment.deployment_id == 'gb202-tp2-cluster'
     assert deployment.cluster.world == 2 and deployment.cluster.export_id == 'fixture-cluster'
     assert len(envelope.ranks) == 2
     contents = set()
