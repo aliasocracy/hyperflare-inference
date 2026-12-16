@@ -1017,7 +1017,6 @@ def _staged_pool_prime_sizes(compiled, *, trim_cublas):
     return tuple(sizes)
 
 
-@_defer_full_collection()
 def _trim_unused_storage(warmup_storage):
     if (hasattr(warmup_storage, "trim_unused")
             and not getattr(warmup_storage, "_retention_scope", False)
@@ -1026,6 +1025,7 @@ def _trim_unused_storage(warmup_storage):
         warmup_storage.trim_unused()
 
 
+@_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
                      progress=None, label="Prepare serving graphs", cache_root=None, retain_graphs=False,
