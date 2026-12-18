@@ -429,7 +429,6 @@ impl Settings {
                 .memory_limit
                 .or_else(|| self.memory_reserve.map(MemoryLimit::Reserve)),
             kv_cache_limit: self.kv_cache_limit.unwrap_or_default(),
-            embedding_table_storage: self.default_embedding_table_storage.flatten(),
             embedding_table_share_directory: self.embedding_table_share_directory.clone(),
             // Desktop sharing is always host-configured (`[paths] embedding_table_share`), so
             // the load treats it as advisory: unusable loads fall back to private tables.
