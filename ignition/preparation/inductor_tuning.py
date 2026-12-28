@@ -10,6 +10,7 @@ import inspect
 import os
 import pickle
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
@@ -190,6 +191,21 @@ def _execution_identity(source_identity, source, device, kernels, bindings=()):
                              hashlib.sha256(cubin).digest()) for name, config, cubin in kernels))
     return hashlib.sha256(pickle.dumps(("prepared-forward-v2", source_identity, normalized, programs, bindings),
                                       protocol=5)).hexdigest()
+
+
+_COMPRESS_SERIALIZED_ON_FREEZE: ContextVar[bool] = ContextVar(
+    "flare_compress_serialized_on_freeze", default=True
+)
+
+
+@contextmanager
+def _uncompressed_freeze():
+    """Skip intermediate zlib compression when frozen artifacts are saved and released immediately."""
+    token = _COMPRESS_SERIALIZED_ON_FREEZE.set(False)
+    try:
+        yield
+    finally:
+        _COMPRESS_SERIALIZED_ON_FREEZE.reset(token)
 
 
 class InductorSelections:
@@ -484,9 +500,17 @@ class InductorSelections:
                 bundle = replace(bundle, static_autotuners=snapshots)
                 _sanitize_static_bundle(bundle, frozen=True)
                 _freeze_tuning_winners(bundle)
-            entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
+            raw = getattr(backend, "_serialized_artifact_raw", None)
+            serialized = raw if raw is not None else zlib.decompress(backend._serialized_artifact)
+            entry, kernels, constants = pickle.loads(serialized)
             entry.compiled_fw.result._triton_bundle = bundle
-            backend._serialized_artifact = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
+            updated = pickle.dumps((entry, kernels, constants))
+            if _COMPRESS_SERIALIZED_ON_FREEZE.get():
+                backend._serialized_artifact = zlib.compress(updated, level=1)
+                backend._serialized_artifact_raw = None
+            else:
+                backend._serialized_artifact = None
+                backend._serialized_artifact_raw = updated
         backend._tuning_frozen = True
         if self.source_identity is not None:
             from torch.utils._pytree import tree_map

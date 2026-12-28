@@ -557,6 +557,7 @@ class StorageBackend(SerializableCallable):
                 fake_mode=detect_fake_mode(examples), options={'config_patches': _compile_options(options)},
                 aot=True, donate_graph_module=True)
         self._serialized_artifact = None
+        self._serialized_artifact_raw = None
         self._cuda_allocation_sizes = None
         self._tuning_frozen = False
         self._bound = None
@@ -600,6 +601,7 @@ class StorageBackend(SerializableCallable):
         self.signature = ()
         self.invocations = ()
         self._serialized_artifact = None
+        self._serialized_artifact_raw = None
         if graph is not None:
             import ctypes
             from torch._inductor.runtime.triton_heuristics import CachingAutotuner, StaticTritonCompileResult
@@ -633,9 +635,14 @@ class StorageBackend(SerializableCallable):
 
     @classmethod
     def serialize_compile_artifacts(cls, fn):
+        raw = getattr(fn, "_serialized_artifact_raw", None)
         with _artifact_kernel_table():
-            artifact = (fn.artifact.serialize() if fn._serialized_artifact is None
-                        else zlib.decompress(fn._serialized_artifact))
+            if raw is not None:
+                artifact = raw
+            elif fn._serialized_artifact is None:
+                artifact = fn.artifact.serialize()
+            else:
+                artifact = zlib.decompress(fn._serialized_artifact)
         calls = _serialized_invocations(fn.invocations)
         sizes = getattr(fn, "_cuda_allocation_sizes", None)
         if sizes is None:
@@ -663,6 +670,7 @@ class StorageBackend(SerializableCallable):
             fn.invocations = []
             fn.artifact = None
             fn._serialized_artifact = None
+            fn._serialized_artifact_raw = None
             fn._bound = None
             return fn
         fn.invocations = []
@@ -976,8 +984,13 @@ class BoundForward:
         if serialization_owners and any(owner.serialize_fn is not serialization_owners[0].serialize_fn
                                         for owner in serialization_owners):
             raise RuntimeError("bundled Inductor serializer changed before capture")
-        released = len(state.guards_state) + len(backend._serialized_artifact or b"")
+        released = (
+            len(state.guards_state)
+            + len(backend._serialized_artifact or b"")
+            + len(getattr(backend, "_serialized_artifact_raw", None) or b"")
+        )
         backend._serialized_artifact = None
+        backend._serialized_artifact_raw = None
         for owner in serialization_owners:
             owner.serialize_fn = None
         if serialization_owners:
@@ -2073,6 +2086,8 @@ class ForwardCache:
                 if materialize is None or bad_tkey not in grouped or bad_tkey in recompiled:
                     raise
                 _recompile_stage(bad_tkey)
+        from .inductor_tuning import _uncompressed_freeze
+
         for tkey, bound in templates.items():
             path = stage_paths[tkey]
             unchanged_frozen = (
@@ -2083,7 +2098,8 @@ class ForwardCache:
             if unchanged_frozen:
                 selections.freeze(bound, update_serialized=False)
             else:
-                selections.freeze(bound)
+                with _uncompressed_freeze():
+                    selections.freeze(bound)
                 if tkey not in stage_saved:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     _save_compiled_function(bound.artifact, path)
@@ -2135,7 +2151,7 @@ class ForwardCache:
             allocate_workers,
             compiler_resources,
         )
-        from .inductor_tuning import InductorSelections
+        from .inductor_tuning import InductorSelections, _uncompressed_freeze
 
         group, ranks = coordinator.group, coordinator.ranks
         share = ranks.index(dist.get_rank())
@@ -2523,7 +2539,8 @@ class ForwardCache:
                             if unchanged_frozen:
                                 selections.freeze(bound, update_serialized=False)
                             else:
-                                selections.freeze(bound)
+                                with _uncompressed_freeze():
+                                    selections.freeze(bound)
                                 if compilers[item_key, variant] == share and tkey not in stage_saved:
                                     local_path.parent.mkdir(parents=True, exist_ok=True)
                                     _save_compiled_function(bound.artifact, local_path)
@@ -2596,7 +2613,8 @@ class ForwardCache:
                     if unchanged_frozen:
                         selections.freeze(bound, update_serialized=False)
                     else:
-                        selections.freeze(bound)
+                        with _uncompressed_freeze():
+                            selections.freeze(bound)
                     rel_path, _ = paths[name, variant]
                     local_path = _resolve_shared_path(share_root, rel_path)
                     if compilers[name, variant] == share and not unchanged_frozen:
@@ -2856,7 +2874,7 @@ class ForwardCache:
             if progress is not None:
                 progress.update(f"{name} · {operation}")
 
-        from .inductor_tuning import InductorSelections
+        from .inductor_tuning import InductorSelections, _uncompressed_freeze
 
         if selections is None:
             selections = InductorSelections(self.device, lock_gpu_clocks=self.lock_gpu_clocks,
@@ -2878,7 +2896,8 @@ class ForwardCache:
         if unchanged_frozen:
             selections.freeze(bound, update_serialized=False)
             return bound
-        selections.freeze(bound)
+        with _uncompressed_freeze():
+            selections.freeze(bound)
         report("saving compiled forward")
         _save_compiled_function(bound.artifact, path)
         return bound

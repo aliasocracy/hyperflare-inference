@@ -5,12 +5,13 @@
 """Bind single-device compiled forwards to a tensor-parallel rank's CUDA ordinal."""
 
 import ast
-import inspect
-import re
-import symtable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import lru_cache
+import inspect
+import re
+import symtable
 
 import torch
 
@@ -332,6 +333,11 @@ def _unsupported_kernel_compilation(detail):
     return ValueError(f"unsupported generated Inductor kernel compilation: {detail}")
 
 
+@lru_cache(maxsize=4)
+def _callable_signature(fn):
+    return inspect.signature(fn)
+
+
 def _triton_call_args(call):
     """Return (kernel_name_str, source_code_ast_node) of an async_compile.triton call."""
     from torch._inductor.async_compile import AsyncCompile
@@ -344,7 +350,7 @@ def _triton_call_args(call):
             raise _unsupported_kernel_compilation(ast.unparse(call))
         keywords[kw.arg] = kw.value
     try:
-        bound = inspect.signature(AsyncCompile.triton).bind(None, *call.args, **keywords)
+        bound = _callable_signature(AsyncCompile.triton).bind(None, *call.args, **keywords)
     except TypeError as error:
         raise _unsupported_kernel_compilation(ast.unparse(call)) from error
     name_arg = bound.arguments.get("kernel_name")

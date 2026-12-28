@@ -5,6 +5,7 @@
 
 from contextlib import contextmanager
 from functools import cached_property
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -13,14 +14,53 @@ import threading
 
 from . import _replace
 
+_VERIFIED_CUBIN_LOCK = threading.Lock()
+_VERIFIED_CUBIN_MAX = 4096
+# Maps path string -> ((st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), (len, blake2b_16))
+_VERIFIED_CUBINS: dict[str, tuple[tuple[int, int, int, int, int], tuple[int, bytes]]] = {}
+
+
+def _cubin_stat_key(target: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.stat(target)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _cubin_digest(data: bytes) -> tuple[int, bytes]:
+    return (len(data), hashlib.blake2b(data, digest_size=16).digest())
+
+
+def _record_verified_cubin(
+    key: str,
+    stat_key: tuple[int, int, int, int, int] | None,
+    digest: tuple[int, bytes],
+) -> None:
+    if stat_key is None:
+        return
+    with _VERIFIED_CUBIN_LOCK:
+        if len(_VERIFIED_CUBINS) >= _VERIFIED_CUBIN_MAX and key not in _VERIFIED_CUBINS:
+            _VERIFIED_CUBINS.pop(next(iter(_VERIFIED_CUBINS)))
+        _VERIFIED_CUBINS[key] = (stat_key, digest)
+
 
 def write_cubin_atomic(path, data: bytes) -> None:
     """Publish cubin bytes via a unique sibling temp file and os.replace."""
     if not isinstance(data, bytes):
         raise TypeError(f"expected bytes for cubin payload, got {type(data).__name__}")
     target = Path(path)
+    key = os.fspath(target)
+    digest = _cubin_digest(data)
+    stat_before = _cubin_stat_key(target)
+    if stat_before is not None:
+        with _VERIFIED_CUBIN_LOCK:
+            cached = _VERIFIED_CUBINS.get(key)
+        if cached is not None and cached == (stat_before, digest):
+            return
     try:
         if target.read_bytes() == data:
+            _record_verified_cubin(key, _cubin_stat_key(target), digest)
             return
     except OSError:
         pass
@@ -42,6 +82,7 @@ def write_cubin_atomic(path, data: bytes) -> None:
                 try:
                     if target.read_bytes() == data:
                         tmp_path.unlink(missing_ok=True)
+                        _record_verified_cubin(key, _cubin_stat_key(target), digest)
                         return
                 except OSError:
                     pass
@@ -49,6 +90,7 @@ def write_cubin_atomic(path, data: bytes) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+    _record_verified_cubin(key, _cubin_stat_key(target), digest)
 
 COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
 _CAPTURE_COOPERATIVE_POLICIES_LOCAL = threading.local()
