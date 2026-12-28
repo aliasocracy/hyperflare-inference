@@ -1188,21 +1188,22 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             elif materialize is not None:
                 materialize()
             ran_uncompiled_warmup = False
-            with retain(), phase(progress, "Warm serving graphs", total=len(names)) as stage:
-                for name in names:
-                    function = functions[name]
-                    if coordinator is not None:
-                        coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
-                    warm.wait_stream(torch.cuda.current_stream(device))
-                    warm.wait_stream(stream)
-                    with warmup(), torch.cuda.stream(warm):
-                        if before_run is not None:
-                            before_run(name)
-                        if name not in compiled:
+            uncompiled_names = [name for name in names if name not in compiled]
+            if uncompiled_names:
+                with retain(), phase(progress, "Warm serving graphs", total=len(uncompiled_names)) as stage:
+                    for name in uncompiled_names:
+                        function = functions[name]
+                        if coordinator is not None:
+                            coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                        warm.wait_stream(torch.cuda.current_stream(device))
+                        warm.wait_stream(stream)
+                        with warmup(), torch.cuda.stream(warm):
+                            if before_run is not None:
+                                before_run(name)
                             function()
                             ran_uncompiled_warmup = True
-                    warm.synchronize()
-                    stage.update(advance=1)
+                        warm.synchronize()
+                        stage.update(advance=1)
             stream.wait_stream(warm)
             seal_low = os.name != "nt" and getattr(warmup_storage, "integrated", False)
             if seal_low:

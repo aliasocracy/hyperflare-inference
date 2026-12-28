@@ -3019,3 +3019,102 @@ def test_capture_forwards_primes_disjoint_segments_once_respecting_trim_cublas(m
         assert not [ev for ev in priming_events[first_fwd_idx:] if ev[0] == "alloc"]
     finally:
         capture.reset_captured_graphs(graphs)
+
+
+def test_capture_forwards_skips_noop_serving_warmup_for_compiled_graphs(monkeypatch):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    monkeypatch.setattr(capture, "_track_capture_min_compute_sms", lambda: nullcontext({}))
+    monkeypatch.setattr(capture, "_track_capture_cooperative_policies", lambda: nullcontext({}))
+    monkeypatch.setattr(capture, "_track_capture_kernel_sm_bindings", lambda: nullcontext([]))
+    monkeypatch.setattr(capture, "_track_capture_grammar_delivery", lambda: nullcontext(
+        SimpleNamespace(freeze=lambda: SimpleNamespace(published_mailboxes=(), waited_events=()))
+    ))
+    monkeypatch.setattr(capture, "release_unused", lambda: None)
+    monkeypatch.setattr(capture, "_record_captured_pool", lambda *a, **kw: None)
+
+    events = []
+
+    class FakeCache:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_many(self, forwards, signatures, **kwargs):
+            events.append(("prepare_many", sorted(forwards)))
+            return {name: _Forward() for name in forwards}
+
+    monkeypatch.setattr(capture, "ForwardCache", FakeCache)
+
+    @contextmanager
+    def transient():
+        events.append("transient")
+        yield
+
+    @contextmanager
+    def retain():
+        events.append("retain")
+        yield
+
+    storage = SimpleNamespace(
+        transient=transient,
+        retain_transient_backing=retain,
+    )
+    coordinator = SimpleNamespace(
+        group=object(),
+        ranks=(0, 1),
+        barrier=lambda label, ranks: events.append(("barrier", label)),
+    )
+    monkeypatch.setattr(
+        capture.torch.distributed,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+
+    # 1. All-compiled catalog: Warm serving graphs does not enter retain/transient/barrier/before_run.
+    capture.capture_forwards(
+        {"prefill": _Forward(), "decode": _Forward()},
+        {"prefill": SimpleNamespace(kind="prefill"), "decode": SimpleNamespace(kind="decode")},
+        session=_session(),
+        device="cuda:0",
+        stream=stream,
+        pool=None,
+        coordinator=coordinator,
+        warmup_storage=storage,
+        before_run=lambda name: events.append(("before_run", name)),
+        compile_decoder=True,
+    )
+    assert events.count("retain") == 1  # Only the compiled prepare_many scope.
+    assert "transient" not in events
+    assert not any(ev[0] == "barrier" and ev[1].startswith("capture warmup ") for ev in events if isinstance(ev, tuple))
+    # before_run fires only once per graph (right before capture), never in a no-op warmup pass.
+    assert sorted(ev[1] for ev in events if isinstance(ev, tuple) and ev[0] == "before_run") == ["decode", "prefill"]
+
+    # 2. Mixed catalog (compiled decode + uncompiled maintenance): only maintenance warms in Warm serving graphs.
+    events.clear()
+    called_uncompiled = []
+
+    class RecordingForward(_Forward):
+        def __init__(self, tag):
+            self.tag = tag
+
+        def __call__(self):
+            called_uncompiled.append(self.tag)
+
+    capture.capture_forwards(
+        {"decode": RecordingForward("decode"), "maint": RecordingForward("maint")},
+        {"decode": SimpleNamespace(kind="decode"), "maint": SimpleNamespace(kind="maintenance")},
+        session=_session(),
+        device="cuda:0",
+        stream=stream,
+        pool=None,
+        coordinator=coordinator,
+        warmup_storage=storage,
+        before_run=lambda name: events.append(("before_run", name)),
+        compile_decoder=True,
+    )
+    assert events.count("retain") == 2
+    assert events.count("transient") == 1
+    assert [ev[1] for ev in events if isinstance(ev, tuple) and ev[0] == "barrier" and ev[1].startswith("capture warmup ")] == [
+        "capture warmup maint",
+    ]
+    assert called_uncompiled == ["maint", "maint"]  # 1 warmup + 1 capture.
+
