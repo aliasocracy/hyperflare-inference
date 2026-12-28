@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use helios_core::runtime_core::{
     CU_STREAM_MEM_OP_BARRIER, CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
@@ -3950,11 +3950,108 @@ fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i3
 /// explicit `request.modules` entries are always preserved under their declared names. Both
 /// `kernels` and `functions` are remapped identically to preserve
 /// `kernels[i].module == functions[i].module`.
+fn parallel_try_map_by_size<T, R, F>(
+    items: &[T],
+    size_of: impl Fn(&T) -> usize,
+    worker_limit: Option<usize>,
+    f: F,
+) -> ExportResult<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> ExportResult<R> + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = worker_limit
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+        })
+        .clamp(1, items.len());
+    if workers == 1 {
+        return items.iter().map(&f).collect();
+    }
+    // Schedule largest images first (LPT) with dynamic work-stealing so large fat cubins
+    // do not stall the tail, while returning results and earliest errors in input order.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&idx| (std::cmp::Reverse(size_of(&items[idx])), idx));
+    let next = AtomicUsize::new(0);
+    let mut worker_outputs: Vec<Vec<(usize, ExportResult<R>)>> =
+        (0..workers).map(|_| Vec::new()).collect();
+    std::thread::scope(|scope| {
+        for out in &mut worker_outputs {
+            let order = &order;
+            let next = &next;
+            let f = &f;
+            scope.spawn(move || {
+                loop {
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    if pos >= order.len() {
+                        break;
+                    }
+                    let idx = order[pos];
+                    out.push((idx, f(&items[idx])));
+                }
+            });
+        }
+    });
+    let mut results: Vec<Option<ExportResult<R>>> = (0..items.len()).map(|_| None).collect();
+    for chunk in worker_outputs {
+        for (idx, res) in chunk {
+            results[idx] = Some(res);
+        }
+    }
+    results
+        .into_iter()
+        .map(|slot| slot.expect("every input item processed"))
+        .collect()
+}
+
+fn strip_and_prune_modules(
+    modules: BTreeMap<String, Arc<[u8]>>,
+    keep_by_module: &HashMap<String, BTreeSet<String>>,
+    worker_limit: Option<usize>,
+) -> ExportResult<BTreeMap<String, Arc<[u8]>>> {
+    let entries: Vec<(String, Arc<[u8]>)> = modules.into_iter().collect();
+    let pruned = parallel_try_map_by_size(
+        &entries,
+        |(_, image)| image.len(),
+        worker_limit,
+        |(name, image)| {
+            let keep_functions: BTreeSet<&str> = keep_by_module
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            cubin::strip_and_prune(image, &keep_functions).map(Arc::<[u8]>::from)
+        },
+    )?;
+    let mut stripped_modules = BTreeMap::new();
+    for ((name, _), exported) in entries.into_iter().zip(pruned) {
+        stripped_modules.insert(name, exported);
+    }
+    Ok(stripped_modules)
+}
+
 fn deduplicate_discovered_modules(
     discovered: &[String],
     modules: &mut BTreeMap<String, Arc<[u8]>>,
     kernels: &mut [Kernel],
     functions: &mut [wire::Function],
+) -> ExportResult<(usize, u64)> {
+    deduplicate_discovered_modules_with_workers(discovered, modules, kernels, functions, None)
+}
+
+fn deduplicate_discovered_modules_with_workers(
+    discovered: &[String],
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    kernels: &mut [Kernel],
+    functions: &mut [wire::Function],
+    worker_limit: Option<usize>,
 ) -> ExportResult<(usize, u64)> {
     struct CanonicalModule {
         name: String,
@@ -3979,28 +4076,37 @@ fn deduplicate_discovered_modules(
         }
     }
 
+    let candidates: Vec<(&String, Arc<[u8]>)> = discovered
+        .iter()
+        .filter(|name| !self_conflicting.contains(name.as_str()))
+        .filter_map(|name| modules.get(name).map(|image| (name, Arc::clone(image))))
+        .collect();
+    let inspected = parallel_try_map_by_size(
+        &candidates,
+        |(_, image)| image.len(),
+        worker_limit,
+        |(_, image)| {
+            if !image.starts_with(b"\x7fELF") {
+                return Ok(None);
+            }
+            let (globals, has_state_sections) = cubin::inspect_module_state(image)?;
+            if !globals.is_empty() || has_state_sections {
+                return Ok(None);
+            }
+            let digest: [u8; 32] = Sha256::digest(image).into();
+            Ok(Some(digest))
+        },
+    )?;
+
     let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
     let mut remap: HashMap<String, String> = HashMap::new();
     let mut deduped_bytes = 0u64;
 
-    for name in discovered {
-        if self_conflicting.contains(name.as_str()) {
-            continue;
-        }
-        let Some(image) = modules.get(name) else {
+    for ((name, image), digest) in candidates.into_iter().zip(inspected) {
+        let Some(digest) = digest else {
             continue;
         };
-        let is_stateful = if image.starts_with(b"\x7fELF") {
-            let (globals, has_state_sections) = cubin::inspect_module_state(image)?;
-            !globals.is_empty() || has_state_sections
-        } else {
-            true
-        };
-        if is_stateful {
-            continue;
-        }
         let symbols = module_symbols.get(name.as_str());
-        let digest: [u8; 32] = Sha256::digest(image).into();
         let buckets = by_digest.entry(digest).or_default();
         if let Some(target) = buckets.iter_mut().find(|candidate| {
             candidate.image.as_ref() == image.as_ref()
@@ -4026,7 +4132,7 @@ fn deduplicate_discovered_modules(
         } else {
             buckets.push(CanonicalModule {
                 name: name.clone(),
-                image: Arc::clone(image),
+                image,
                 symbol_sigs: symbols.cloned().unwrap_or_default(),
             });
         }
@@ -4520,17 +4626,7 @@ pub(crate) fn capture_rank(
             .or_default()
             .insert(function.symbol.clone());
     }
-    let mut stripped_modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
-    for (name, image) in modules {
-        let keep_functions: BTreeSet<&str> = keep_by_module
-            .get(&name)
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
-        let exported = cubin::strip_and_prune(&image, &keep_functions)?;
-        stripped_modules.insert(name, Arc::from(exported));
-    }
+    let mut stripped_modules = strip_and_prune_modules(modules, &keep_by_module, None)?;
     let (post_prune_deduped_modules, post_prune_deduped_bytes) = deduplicate_discovered_modules(
         &discovered_modules,
         &mut stripped_modules,
@@ -7947,6 +8043,198 @@ mod tests {
             assert!(stripped.contains_key(&kernel.module));
         }
         Ok(())
+    }
+
+    #[test]
+    fn parallel_cubin_strip_and_dedup_matches_serial_bit_for_bit() -> ExportResult<()> {
+        fn build_elf(text_len: usize, text_fill: u8, extra: Option<(&[u8], &[u8])>, debug: &[u8]) -> Arc<[u8]> {
+            let mut shstr = vec![0u8];
+            let mut add_sh = |name: &[u8]| -> u32 {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(name);
+                shstr.push(0);
+                off
+            };
+            let strtab = b"\0kern\0".to_vec();
+            let mut symtab = vec![0u8; 48];
+            symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+            symtab[28] = 0x12; // STB_GLOBAL | STT_FUNC
+            symtab[30..32].copy_from_slice(&4u16.to_le_bytes());
+            symtab[40..48].copy_from_slice(&(text_len as u64).to_le_bytes());
+
+            let off_shstr = add_sh(b".shstrtab");
+            let off_str = add_sh(b".strtab");
+            let off_sym = add_sh(b".symtab");
+            let off_text = add_sh(b".text.kern");
+            let off_debug = add_sh(b".debug_info");
+            let off_extra = extra.map(|(name, _)| add_sh(name));
+
+            let mut img = vec![0u8; 64];
+            img[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            let mut put_sec = |data: &[u8]| -> usize {
+                let off = img.len();
+                img.extend_from_slice(data);
+                off
+            };
+            let shstr_off = put_sec(&shstr);
+            let str_off = put_sec(&strtab);
+            let sym_off = put_sec(&symtab);
+            let text_off = put_sec(&vec![text_fill; text_len]);
+            let debug_off = put_sec(debug);
+            let extra_off = extra.map(|(_, data)| put_sec(data));
+
+            let shoff = img.len();
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, stride: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&stride.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstr.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_text, 1, 0x6, text_off, text_len, 0, 0);
+            push_shdr(off_debug, 1, 0, debug_off, debug.len(), 0, 0);
+            let mut shnum = 6u16;
+            if let (Some(name_off), Some((_, data)), Some(data_off)) = (off_extra, extra, extra_off) {
+                push_shdr(name_off, 1, 0x3, data_off, data.len(), 0, 0);
+                shnum += 1;
+            }
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&shnum.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        let mut base_modules = BTreeMap::new();
+        let mut discovered = Vec::new();
+        let mut base_kernels = Vec::new();
+        let mut base_functions = Vec::new();
+        let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+        for i in 0..48usize {
+            let group = i % 6;
+            let text_len = match group {
+                0 => 64 * 1024,
+                1 => 16 * 1024,
+                2 => 4 * 1024,
+                3 => 1024,
+                4 => 512,
+                _ => 256,
+            };
+            let extra = if group == 4 {
+                Some((b".nv.texref".as_slice(), b"state".as_slice()))
+            } else {
+                None
+            };
+            let debug = if i % 2 == 0 {
+                format!("/tmp/path_a_{group}.py\0")
+            } else {
+                format!("/tmp/path_b_{i}.py\0")
+            };
+            let image = build_elf(text_len, (group as u8) + 1, extra, debug.as_bytes());
+            let name = if i == 0 {
+                "explicit_0".to_owned()
+            } else {
+                format!("module-{i:02}")
+            };
+            base_modules.insert(name.clone(), image);
+            if i > 0 {
+                discovered.push(name.clone());
+            }
+            base_kernels.push(Kernel {
+                function: i + 1,
+                module: name.clone(),
+                arguments: vec![],
+            });
+            base_functions.push(wire::Function {
+                module: name.clone(),
+                symbol: "kern".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![
+                    wire::FunctionAttribute { id: 8, value: (i as i32) * 1024 },
+                    wire::FunctionAttribute { id: 9, value: 50 },
+                ],
+            });
+            keep_by_module.insert(name, BTreeSet::from(["kern".to_owned()]));
+        }
+
+        let run_pipeline = |workers: usize| -> ExportResult<(
+            (usize, u64),
+            (usize, u64),
+            BTreeMap<String, Arc<[u8]>>,
+            Vec<String>,
+            Vec<String>,
+        )> {
+            let mut modules = base_modules.clone();
+            let mut kernels = base_kernels.clone();
+            let mut functions = base_functions.clone();
+            let raw = deduplicate_discovered_modules_with_workers(
+                &discovered,
+                &mut modules,
+                &mut kernels,
+                &mut functions,
+                Some(workers),
+            )?;
+            let mut stripped = strip_and_prune_modules(modules, &keep_by_module, Some(workers))?;
+            let post = deduplicate_discovered_modules_with_workers(
+                &discovered,
+                &mut stripped,
+                &mut kernels,
+                &mut functions,
+                Some(workers),
+            )?;
+            let kernel_mods = kernels.into_iter().map(|k| k.module).collect();
+            let func_mods = functions.into_iter().map(|f| f.module).collect();
+            Ok((raw, post, stripped, kernel_mods, func_mods))
+        };
+
+        let serial = run_pipeline(1)?;
+        let parallel = run_pipeline(8)?;
+        assert_eq!(serial.0, parallel.0);
+        assert_eq!(serial.1, parallel.1);
+        assert_eq!(serial.2.len(), parallel.2.len());
+        for ((k1, v1), (k2, v2)) in serial.2.iter().zip(parallel.2.iter()) {
+            assert_eq!(k1, k2);
+            assert_eq!(v1.as_ref(), v2.as_ref());
+        }
+        assert_eq!(serial.3, parallel.3);
+        assert_eq!(serial.4, parallel.4);
+        assert!(serial.0.0 > 0, "expected raw stateless duplicates");
+        assert!(serial.1.0 > 0, "expected post-strip debug-only duplicates");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_try_map_preserves_earliest_error_under_lpt_reordering() {
+        // Item 5 is largest (scheduled first by LPT), while item 1 is earlier in input order.
+        let items: Vec<(usize, usize)> = vec![
+            (0, 10),
+            (1, 20),
+            (2, 30),
+            (3, 40),
+            (4, 50),
+            (5, 10_000),
+        ];
+        let err = parallel_try_map_by_size(&items, |&(_, sz)| sz, Some(4), |&(idx, _)| {
+            if idx == 1 || idx == 5 {
+                Err(invalid(format!("boom-{idx}")))
+            } else {
+                Ok(idx)
+            }
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("boom-1"),
+            "expected earliest input error boom-1, got {err}"
+        );
     }
 
     #[test]
